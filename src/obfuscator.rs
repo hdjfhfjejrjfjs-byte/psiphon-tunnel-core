@@ -27,7 +27,7 @@ pub const OBFUSCATE_MAGIC_VALUE: u32 = 0x0BF5_CA7E;
 pub const CLIENT_TO_SERVER_IV: &[u8] = b"client_to_server";
 pub const SERVER_TO_CLIENT_IV: &[u8] = b"server_to_client";
 pub const SSH_MSG_NEWKEYS: u8 = 21;
-pub const SSH_MAX_PACKET_LEN: usize = 35_000;
+pub const SSH_MAX_PACKET_LEN: usize = 256 * 1024;
 
 /// Pure-Rust `#![forbid(unsafe_code)]` RC4 stream cipher for Psiphon OSSH & Meek cookies.
 pub struct Rc4 {

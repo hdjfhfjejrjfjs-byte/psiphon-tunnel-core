@@ -1899,8 +1899,6 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.49.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b206640a622d63529540fc48036aa39f211b2b71432a451156004f40655cdb4"
 dependencies = [
  "aes",
  "aes-gcm",

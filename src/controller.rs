@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -31,7 +32,29 @@ use crate::error::PsiphonError;
 use crate::meek::{DuplexBoxStream, MeekDialSpec, dial_meek_stream};
 use crate::notice::{emit_active_tunnel, emit_cdn_fronting_scan_found, emit_tunnels};
 use crate::obfuscator::{OsshStream, ShadowsocksOsshStream};
-use crate::server_entry::{ServerEntry, candidate_server_entries, promote_server_entry};
+use crate::server_entry::{
+    ServerEntry, candidate_server_entries, fetch_remote_server_list, import_server_entry_lines,
+    open_data_store, promote_server_entry,
+};
+
+fn default_psiphon_client_platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android_hiddify"
+    } else if cfg!(target_os = "ios") {
+        "iOS_hiddify"
+    } else if cfg!(target_os = "macos") {
+        "macOS_hiddify"
+    } else if cfg!(target_os = "windows") {
+        "Windows_hiddify"
+    } else {
+        "Linux_hiddify"
+    }
+}
+
+fn is_two_upper_ascii(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
+}
 
 pub const TUNNEL_CHECK_TARGET: &str = "127.0.0.1:0";
 
@@ -49,6 +72,13 @@ pub struct SshPasswordPayload {
 
 struct PsiphonSshHandler {
     expected_host_key: Vec<u8>,
+    disconnect_notify: Arc<Notify>,
+}
+
+impl Drop for PsiphonSshHandler {
+    fn drop(&mut self) {
+        self.disconnect_notify.notify_waiters();
+    }
 }
 
 #[async_trait::async_trait]
@@ -125,7 +155,8 @@ impl Dialer for SharedDialer {
 }
 
 struct ActiveTunnel {
-    ssh_handle: Arc<tokio::sync::Mutex<russh::client::Handle<PsiphonSshHandler>>>,
+    ssh_handle: Arc<russh::client::Handle<PsiphonSshHandler>>,
+    disconnect_notify: Arc<Notify>,
     protocol: String,
     server_tag: String,
 }
@@ -136,6 +167,8 @@ pub struct Controller {
     config: Config,
     custom_dialer: Option<Arc<dyn Dialer>>,
     active: RwLock<Option<Arc<ActiveTunnel>>>,
+    running: AtomicBool,
+    tunnel_ready_notify: Notify,
     reconnect_notify: Notify,
 }
 
@@ -145,6 +178,8 @@ impl Controller {
             config,
             custom_dialer: None,
             active: RwLock::new(None),
+            running: AtomicBool::new(false),
+            tunnel_ready_notify: Notify::new(),
             reconnect_notify: Notify::new(),
         }))
     }
@@ -154,12 +189,21 @@ impl Controller {
             config,
             custom_dialer: Some(dialer),
             active: RwLock::new(None),
+            running: AtomicBool::new(false),
+            tunnel_ready_notify: Notify::new(),
             reconnect_notify: Notify::new(),
         }))
     }
 
     pub fn has_active_tunnel(&self) -> bool {
-        self.active.read().is_some()
+        self.active
+            .read()
+            .as_ref()
+            .is_some_and(|t| !t.ssh_handle.is_closed())
+    }
+
+    pub fn is_establishing(&self) -> bool {
+        self.running.load(Ordering::Acquire) && !self.has_active_tunnel()
     }
 
     pub fn active_protocol(&self) -> Option<String> {
@@ -167,44 +211,160 @@ impl Controller {
     }
 
     pub fn network_changed(&self) {
-        *self.active.write() = None;
-        emit_tunnels(0);
+        let prev = self.active.write().take();
+        if let Some(tun) = prev {
+            emit_tunnels(0);
+            Self::spawn_disconnect(&tun.ssh_handle);
+        }
         self.reconnect_notify.notify_waiters();
+    }
+
+    fn spawn_disconnect(handle: &Arc<russh::client::Handle<PsiphonSshHandler>>) {
+        if handle.is_closed() {
+            return;
+        }
+        let h = Arc::clone(handle);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    h.disconnect(russh::Disconnect::ByApplication, "", ""),
+                )
+                .await;
+            });
+        }
+    }
+
+    fn invalidate_tunnel(&self, failed: &Arc<ActiveTunnel>) {
+        let removed = {
+            let mut guard = self.active.write();
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, failed)) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(tun) = removed {
+            emit_tunnels(0);
+            Self::spawn_disconnect(&tun.ssh_handle);
+            self.reconnect_notify.notify_waiters();
+        }
     }
 
     /// Dials `address` (`"host:port"`) over the active SSH tunnel (`direct-tcpip`).
     /// Special target `"127.0.0.1:0"` checks whether a tunnel is currently active without opening a remote socket.
     pub async fn dial(&self, address: &str) -> Result<BoxStream, PsiphonError> {
-        let Some(tun) = self.active.read().clone() else {
-            return Err(PsiphonError::NoActiveTunnels);
-        };
-        if address == TUNNEL_CHECK_TARGET {
-            let (_a, _b) = tokio::io::duplex(64);
-            return Ok(Box::new(DuplexBoxStream(_a)));
+        let cancel = CancelToken::new();
+        self.dial_with_cancel(&cancel, address, false).await
+    }
+
+    /// Dials `address` over the active SSH tunnel, optionally waiting while the controller is actively
+    /// establishing a tunnel (`wait_if_establishing`) until `cancel` triggers or the controller stops.
+    pub async fn dial_with_cancel(
+        &self,
+        cancel: &CancelToken,
+        address: &str,
+        wait_if_establishing: bool,
+    ) -> Result<BoxStream, PsiphonError> {
+        let mut retried_dead_tunnel = false;
+        loop {
+            let tun = loop {
+                if let Some(t) = self.active.read().clone() {
+                    if t.ssh_handle.is_closed() {
+                        self.invalidate_tunnel(&t);
+                    } else {
+                        break t;
+                    }
+                }
+                if !wait_if_establishing
+                    || !self.running.load(Ordering::Acquire)
+                    || address == TUNNEL_CHECK_TARGET
+                {
+                    return Err(PsiphonError::NoActiveTunnels);
+                }
+                let notified = self.tunnel_ready_notify.notified();
+                if let Some(t) = self.active.read().clone()
+                    && !t.ssh_handle.is_closed()
+                {
+                    break t;
+                }
+                if !self.running.load(Ordering::Acquire) {
+                    return Err(PsiphonError::NoActiveTunnels);
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(PsiphonError::NoActiveTunnels),
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            };
+            if address == TUNNEL_CHECK_TARGET {
+                let (_a, _b) = tokio::io::duplex(64);
+                return Ok(Box::new(DuplexBoxStream(_a)));
+            }
+
+            let (host, port_str) = address
+                .rsplit_once(':')
+                .ok_or_else(|| PsiphonError::Ssh(format!("invalid dial address: {address}")))?;
+            let host_clean = host.trim_matches(['[', ']']);
+            let port: u16 = port_str
+                .parse()
+                .map_err(|e| PsiphonError::Ssh(format!("invalid dial port: {e}")))?;
+
+            let open_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(PsiphonError::Ssh("dial cancelled".into()));
+                }
+                r = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    tun.ssh_handle.channel_open_direct_tcpip(host_clean, u32::from(port), "0.0.0.0", 0),
+                ) => r,
+            };
+
+            match open_res {
+                Ok(Ok(ch)) => return Ok(Box::new(RusshChannelStream(ch.into_stream()))),
+                Ok(Err(err)) => {
+                    let session_dead = tun.ssh_handle.is_closed()
+                        || matches!(
+                            err,
+                            russh::Error::Disconnect
+                                | russh::Error::SendError
+                                | russh::Error::HUP
+                                | russh::Error::InactivityTimeout
+                                | russh::Error::IO(_)
+                        );
+                    if session_dead {
+                        self.invalidate_tunnel(&tun);
+                        if wait_if_establishing && !retried_dead_tunnel {
+                            retried_dead_tunnel = true;
+                            continue;
+                        }
+                    }
+                    return Err(PsiphonError::Ssh(format!("SSH direct-tcpip failed: {err}")));
+                }
+                Err(_) => {
+                    if tun.ssh_handle.is_closed() {
+                        self.invalidate_tunnel(&tun);
+                        if wait_if_establishing && !retried_dead_tunnel {
+                            retried_dead_tunnel = true;
+                            continue;
+                        }
+                    }
+                    return Err(PsiphonError::Ssh(format!(
+                        "SSH direct-tcpip timed out to {address}"
+                    )));
+                }
+            }
         }
-
-        let (host, port_str) = address
-            .rsplit_once(':')
-            .ok_or_else(|| PsiphonError::Ssh(format!("invalid dial address: {address}")))?;
-        let host_clean = host.trim_matches(['[', ']']);
-        let port: u16 = port_str
-            .parse()
-            .map_err(|e| PsiphonError::Ssh(format!("invalid dial port: {e}")))?;
-
-        let guard = tun.ssh_handle.lock().await;
-        let ch = guard
-            .channel_open_direct_tcpip(host_clean, u32::from(port), "0.0.0.0", 0)
-            .await
-            .map_err(|e| PsiphonError::Ssh(format!("SSH direct-tcpip failed: {e}")))?;
-        Ok(Box::new(RusshChannelStream(ch.into_stream())))
     }
 
     /// Runs the controller lifecycle until `cancel` is triggered or `EstablishTunnelTimeoutSeconds` expires.
     pub async fn run(&self, cancel: CancelToken) {
+        let _ = open_data_store(&self.config);
         let dialer = match self.resolve_dialer() {
             Ok(d) => d,
             Err(_) => return,
         };
+        self.running.store(true, Ordering::Release);
 
         let establish_timeout = match self.config.establish_tunnel_timeout_seconds {
             Some(0) => None,
@@ -236,6 +396,7 @@ impl Controller {
             let proto_name = tun.protocol.clone();
             promote_server_entry(&self.config, &tun.server_tag);
             *self.active.write() = Some(Arc::clone(&tun));
+            self.tunnel_ready_notify.notify_waiters();
 
             emit_tunnels(1);
             emit_active_tunnel(&diag_id, &proto_name, self.config.emit_diagnostic_notices);
@@ -247,27 +408,54 @@ impl Controller {
                 );
             }
 
-            // Keep tunnel open until cancelled, network_changed, or keepalive fails.
-            let mut ka_tick = tokio::time::interval(Duration::from_secs(30));
+            // Keep tunnel open until cancelled, network_changed, SSH session drop, or keepalive failure.
+            let mut ka_tick = tokio::time::interval(Duration::from_secs(20));
             ka_tick.tick().await;
             loop {
+                let disconnected_fut = tun.disconnect_notify.notified();
+                if tun.ssh_handle.is_closed() {
+                    self.invalidate_tunnel(&tun);
+                    break;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        *self.active.write() = None;
-                        emit_tunnels(0);
+                        let prev = self.active.write().take();
+                        self.running.store(false, Ordering::Release);
+                        self.tunnel_ready_notify.notify_waiters();
+                        if let Some(old) = prev {
+                            emit_tunnels(0);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                old.ssh_handle.disconnect(russh::Disconnect::ByApplication, "", ""),
+                            )
+                            .await;
+                        }
                         return;
                     }
                     _ = self.reconnect_notify.notified() => {
+                        Self::spawn_disconnect(&tun.ssh_handle);
+                        break;
+                    }
+                    _ = disconnected_fut => {
+                        self.invalidate_tunnel(&tun);
                         break;
                     }
                     _ = ka_tick.tick() => {
-                        let closed = {
-                            let g = tun.ssh_handle.lock().await;
-                            g.is_closed()
+                        if tun.ssh_handle.is_closed() {
+                            self.invalidate_tunnel(&tun);
+                            break;
+                        }
+                        let ka = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            tun.ssh_handle.send_global_request("keepalive@openssh.com", true, Vec::new()),
+                        )
+                        .await;
+                        let alive = match ka {
+                            Ok(Ok(_)) | Ok(Err(russh::Error::RequestDenied)) => true,
+                            _ => false,
                         };
-                        if closed {
-                            *self.active.write() = None;
-                            emit_tunnels(0);
+                        if !alive {
+                            self.invalidate_tunnel(&tun);
                             break;
                         }
                     }
@@ -275,9 +463,12 @@ impl Controller {
             }
         }
 
-        if self.active.write().take().is_some() {
+        if let Some(old) = self.active.write().take() {
             emit_tunnels(0);
+            Self::spawn_disconnect(&old.ssh_handle);
         }
+        self.running.store(false, Ordering::Release);
+        self.tunnel_ready_notify.notify_waiters();
     }
 
     fn resolve_dialer(&self) -> Result<Arc<dyn Dialer>, PsiphonError> {
@@ -355,32 +546,118 @@ impl Controller {
         cancel: &CancelToken,
         dialer: Arc<dyn Dialer>,
     ) -> Option<(Arc<ActiveTunnel>, Option<(String, String)>)> {
+        let mut rsl_fetched_once = false;
         loop {
             if cancel.is_cancelled() {
                 return None;
             }
-            let candidates = candidate_server_entries(&self.config).ok()?;
+            let mut candidates = candidate_server_entries(&self.config).ok()?;
+            if candidates.is_empty() && !self.config.disable_remote_server_list_fetcher {
+                if fetch_remote_server_list(&self.config, &dialer, cancel).await.is_ok() {
+                    rsl_fetched_once = true;
+                    candidates = candidate_server_entries(&self.config).ok()?;
+                }
+            }
             if candidates.is_empty() {
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    _ = tokio::time::sleep(Duration::from_millis(if rsl_fetched_once { 250 } else { 1500 })) => continue,
                 }
             }
 
-            for (cand_idx, entry) in candidates.iter().enumerate() {
-                for proto in self.config.effective_protocols(cand_idx) {
-                    if cancel.is_cancelled() {
-                        return None;
-                    }
-                    if !entry.supports_protocol(&proto) {
-                        continue;
-                    }
-                    if let Ok((tun, cdn_edge)) =
-                        self.try_connect_entry(cancel, Arc::clone(&dialer), entry, &proto).await
-                    {
-                        return Some((Arc::new(tun), cdn_edge));
+            // Interleave candidate servers across protocol rounds so the parallel worker pool races
+            // distinct Psiphon servers simultaneously rather than pinning all workers onto `candidates[0]`.
+            let per_candidate_protos: Vec<Vec<String>> = candidates
+                .iter()
+                .enumerate()
+                .map(|(cand_idx, entry)| {
+                    self.config
+                        .effective_protocols(cand_idx)
+                        .into_iter()
+                        .filter(|proto| entry.supports_protocol(proto))
+                        .collect()
+                })
+                .collect();
+            let max_rounds = per_candidate_protos
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0);
+            let mut work_queue: Vec<(ServerEntry, String)> = Vec::new();
+            for round in 0..max_rounds {
+                for (entry, protos) in candidates.iter().zip(per_candidate_protos.iter()) {
+                    if let Some(proto) = protos.get(round) {
+                        work_queue.push((entry.clone(), proto.clone()));
                     }
                 }
+            }
+
+            // Concurrent worker pool (`controller.go` `ConnectionWorkerPoolSize` parity: up to 4 parallel dials)
+            let worker_limit = if self.config.connection_worker_pool_size == 0 {
+                4
+            } else {
+                self.config.connection_worker_pool_size.clamp(1, 8)
+            };
+            let cfg_arc = Arc::new(self.config.clone());
+            let batch_cancel = cancel.child();
+            let mut set = tokio::task::JoinSet::new();
+            let mut next_idx = 0usize;
+
+            let spawn_next = |set: &mut tokio::task::JoinSet<
+                Result<(ActiveTunnel, Option<(String, String)>), PsiphonError>,
+            >,
+                              idx: &mut usize|
+             -> bool {
+                if *idx >= work_queue.len() {
+                    return false;
+                }
+                let (entry, proto) = work_queue[*idx].clone();
+                *idx += 1;
+                let cfg = Arc::clone(&cfg_arc);
+                let dialer_c = Arc::clone(&dialer);
+                let tok = batch_cancel.child();
+                set.spawn(async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        Self::try_connect_entry_with_cfg(&cfg, &tok, dialer_c, &entry, &proto),
+                    )
+                    .await;
+                    tok.cancel();
+                    match res {
+                        Ok(r) => r,
+                        Err(_) => Err(PsiphonError::Ssh(format!("connect timeout ({proto})"))),
+                    }
+                });
+                true
+            };
+
+            while set.len() < worker_limit && spawn_next(&mut set, &mut next_idx) {}
+
+            while !set.is_empty() {
+                let joined = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        batch_cancel.cancel();
+                        set.abort_all();
+                        return None;
+                    }
+                    res = set.join_next() => res,
+                };
+                match joined {
+                    Some(Ok(Ok((tun, cdn_edge)))) => {
+                        batch_cancel.cancel();
+                        set.abort_all();
+                        return Some((Arc::new(tun), cdn_edge));
+                    }
+                    Some(_) => {
+                        let _ = spawn_next(&mut set, &mut next_idx);
+                    }
+                    None => break,
+                }
+            }
+
+            if !rsl_fetched_once && !self.config.disable_remote_server_list_fetcher {
+                let _ = fetch_remote_server_list(&self.config, &dialer, cancel).await;
+                rsl_fetched_once = true;
             }
 
             tokio::select! {
@@ -390,16 +667,15 @@ impl Controller {
         }
     }
 
-    async fn try_connect_entry(
-        &self,
+    async fn try_connect_entry_with_cfg(
+        config: &Config,
         cancel: &CancelToken,
         dialer: Arc<dyn Dialer>,
         entry: &ServerEntry,
         proto: &str,
     ) -> Result<(ActiveTunnel, Option<(String, String)>), PsiphonError> {
-        let (outer_stream, cdn_edge) = self
-            .open_protocol_transport(cancel, dialer, entry, proto)
-            .await?;
+        let (outer_stream, cdn_edge) =
+            Self::open_protocol_transport_with_cfg(config, cancel, dialer, entry, proto).await?;
 
         let ssh_ready_stream: BoxStream = if tunnel_protocol_uses_ossh(proto) {
             Box::new(OsshStream::new_client(outer_stream, &entry.ssh_obfuscated_key))
@@ -419,8 +695,10 @@ impl Controller {
             inactivity_timeout: Some(Duration::from_secs(120)),
             ..Default::default()
         });
+        let disconnect_notify = Arc::new(Notify::new());
         let handler = PsiphonSshHandler {
             expected_host_key: expected_hk,
+            disconnect_notify: Arc::clone(&disconnect_notify),
         };
 
         let mut handle = russh::client::connect_stream(ssh_cfg, ssh_ready_stream, handler)
@@ -428,10 +706,10 @@ impl Controller {
             .map_err(|e| PsiphonError::Ssh(format!("SSH connect ({proto}): {e}")))?;
 
         let pw_json = serde_json::to_string(&SshPasswordPayload {
-            session_id: self.config.session_id.clone(),
+            session_id: config.session_id.clone(),
             ssh_password: entry.ssh_password.clone(),
             client_capabilities: vec!["server-requests".into()],
-            sponsor_id: self.config.sponsor_id.clone(),
+            sponsor_id: config.sponsor_id.clone(),
         })
         .map_err(|e| PsiphonError::Ssh(format!("marshal SSHPasswordPayload: {e}")))?;
 
@@ -443,14 +721,104 @@ impl Controller {
             return Err(PsiphonError::Ssh("SSH password rejected".into()));
         }
 
-        // Send post-auth "psiphon-handshake" global request if server advertises ssh-api-requests
-        // and API requests are not disabled. Note: russh global requests can also be answered or
-        // skipped gracefully on standalone SSH servers.
-        let _ = tunnel_protocol_base(proto);
+        // 1:1 Go `tunnel.Activate` -> `NewServerContext` -> `doHandshakeRequest` parity:
+        // Real `psiphond` servers reject all `direct-tcpip` channels with `AdministrativelyProhibited`
+        // until `"psiphon-handshake"` succeeds (`server/api.go:334-360`).
+        let supports_ssh_api = entry.capabilities.iter().any(|c| c == "ssh-api-requests");
+        if !config.disable_api && supports_ssh_api {
+            let prop_id = if config.propagation_channel_id.trim().is_empty() {
+                "FFFFFFFFFFFFFFFF"
+            } else {
+                config.propagation_channel_id.trim()
+            };
+            let sponsor_id = if config.sponsor_id.trim().is_empty() {
+                "FFFFFFFFFFFFFFFF"
+            } else {
+                config.sponsor_id.trim()
+            };
+            let client_ver = {
+                let v = config.client_version.trim();
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    "0"
+                } else {
+                    v
+                }
+            };
+            let client_plat = {
+                let p = config.client_platform.trim();
+                if p.is_empty() {
+                    default_psiphon_client_platform().to_string()
+                } else {
+                    p.split_whitespace().collect::<Vec<_>>().join("_")
+                }
+            };
+
+            let mut params = serde_json::Map::new();
+            params.insert("propagation_channel_id".into(), prop_id.into());
+            params.insert("sponsor_id".into(), sponsor_id.into());
+            params.insert("client_version".into(), client_ver.into());
+            params.insert("client_platform".into(), client_plat.into());
+            params.insert(
+                "relay_protocol".into(),
+                tunnel_protocol_base(proto).into(),
+            );
+            params.insert("established_tunnels_count".into(), "0".into());
+            params.insert("authorizations".into(), serde_json::Value::Array(Vec::new()));
+            if !entry.web_server_secret.trim().is_empty() {
+                params.insert(
+                    "server_secret".into(),
+                    entry.web_server_secret.trim().into(),
+                );
+            }
+            let egress = config.egress_region.trim();
+            if is_two_upper_ascii(egress) {
+                params.insert("egress_region".into(), egress.into());
+            }
+            let srv_reg = entry.region.trim();
+            if is_two_upper_ascii(srv_reg) {
+                params.insert("server_entry_region".into(), srv_reg.into());
+            }
+            let srv_src = entry.local_source.trim();
+            if matches!(
+                srv_src,
+                "EMBEDDED" | "REMOTE" | "DISCOVERY" | "TARGET" | "OBFUSCATED" | "EXCHANGED"
+            ) {
+                params.insert("server_entry_source".into(), srv_src.into());
+            }
+
+            let req_bytes = serde_json::to_vec(&serde_json::Value::Object(params))
+                .map_err(|e| PsiphonError::Ssh(format!("marshal psiphon-handshake: {e}")))?;
+
+            let hs_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(PsiphonError::Ssh("psiphon-handshake cancelled".into()));
+                }
+                r = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    handle.send_global_request("psiphon-handshake", true, req_bytes),
+                ) => r,
+            };
+            let resp_opt = hs_res
+                .map_err(|_| PsiphonError::Ssh("psiphon-handshake timed out".into()))?
+                .map_err(|e| PsiphonError::Ssh(format!("psiphon-handshake failed: {e}")))?;
+            if let Some(resp_bytes) = resp_opt
+                && let Ok(hs_val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                && let Some(arr) = hs_val
+                    .get("encoded_server_list")
+                    .and_then(|v| v.as_array())
+            {
+                let lines: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if !lines.is_empty() {
+                    let joined = lines.join("\n");
+                    let _ = import_server_entry_lines(config, &joined, "DISCOVERY", false);
+                }
+            }
+        }
 
         Ok((
             ActiveTunnel {
-                ssh_handle: Arc::new(tokio::sync::Mutex::new(handle)),
+                ssh_handle: Arc::new(handle),
+                disconnect_notify,
                 protocol: proto.to_string(),
                 server_tag: entry.tag.clone(),
             },
@@ -458,15 +826,15 @@ impl Controller {
         ))
     }
 
-    async fn open_protocol_transport(
-        &self,
+    async fn open_protocol_transport_with_cfg(
+        config: &Config,
         cancel: &CancelToken,
         dialer: Arc<dyn Dialer>,
         entry: &ServerEntry,
         proto: &str,
     ) -> Result<(BoxStream, Option<(String, String)>), PsiphonError> {
         if tunnel_protocol_uses_meek(proto) {
-            return self.open_meek_transport(cancel, dialer, entry, proto).await;
+            return Self::open_meek_transport_with_cfg(config, cancel, dialer, entry, proto).await;
         }
 
         match proto {
@@ -526,8 +894,8 @@ impl Controller {
         }
     }
 
-    async fn open_meek_transport(
-        &self,
+    async fn open_meek_transport_with_cfg(
+        config: &Config,
         cancel: &CancelToken,
         dialer: Arc<dyn Dialer>,
         entry: &ServerEntry,
@@ -590,7 +958,7 @@ impl Controller {
 
         if is_cdn
             && let Some((ov_addr, ov_sni, ov_alpn)) =
-                self.select_cdn_override(entry, &host_header)
+                Self::select_cdn_override_with_cfg(config, entry, &host_header)
         {
             dial_host = ov_addr.clone();
             sni_name = ov_sni.clone();
@@ -617,8 +985,8 @@ impl Controller {
         Ok((stream, cdn_edge_used))
     }
 
-    fn select_cdn_override(
-        &self,
+    fn select_cdn_override_with_cfg(
+        config: &Config,
         entry: &ServerEntry,
         host_header: &str,
     ) -> Option<(String, String, Vec<String>)> {
@@ -627,7 +995,7 @@ impl Controller {
             cands.push(entry.ip_address.clone());
         }
 
-        for ov in &self.config.fronted_meek_dial_overrides {
+        for ov in &config.fronted_meek_dial_overrides {
             if ov.matches(&entry.fronting_provider_id, &cands, host_header)
                 && let Some(addr) = ov.dial_addresses.first()
             {
@@ -636,10 +1004,10 @@ impl Controller {
             }
         }
 
-        if self.config.fronted_meek_cdn_scan_use_built_in_spec {
+        if config.fronted_meek_cdn_scan_use_built_in_spec {
             for set in BUILTIN_CDN_SCAN_SETS {
-                let selected = self.config.fronted_meek_cdn_scan_built_in_sets.is_empty()
-                    || self.config.fronted_meek_cdn_scan_built_in_sets.iter().any(|w| {
+                let selected = config.fronted_meek_cdn_scan_built_in_sets.is_empty()
+                    || config.fronted_meek_cdn_scan_built_in_sets.iter().any(|w| {
                         let clean = w.trim().trim_start_matches("built-in-");
                         clean.eq_ignore_ascii_case(set.short_name)
                     });

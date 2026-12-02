@@ -35,9 +35,9 @@ pub use obfuscator::{
 pub use server_entry::{
     AuthenticatedDataPackage, SERVER_ENTRY_SOURCE_EMBEDDED, SERVER_ENTRY_SOURCE_REMOTE,
     SERVER_ENTRY_SOURCE_TARGET, ServerEntry, candidate_server_entries, close_data_store,
-    decode_server_entry, encode_server_entry, import_embedded_server_entries,
-    import_server_entry_lines, open_data_store, promote_server_entry,
-    read_authenticated_data_package, verify_server_entry_ed25519,
+    decode_server_entry, encode_server_entry, fetch_remote_server_list,
+    import_embedded_server_entries, import_server_entry_lines, open_data_store,
+    promote_server_entry, read_authenticated_data_package, verify_server_entry_ed25519,
 };
 
 #[cfg(test)]
@@ -331,5 +331,86 @@ mod tests {
         let mut out = [0u8; 32];
         let n = cli_ss.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"ss-ossh-frame");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_remote_server_list_http_and_persist() {
+        let mut rng = rand::thread_rng();
+        let rsa_priv = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let rsa_pub = RsaPublicKey::from(&rsa_priv);
+        let pub_der = rsa_pub.to_public_key_der().unwrap();
+        let pub_b64 = BASE64_STD.encode(pub_der.as_bytes());
+        let key_digest_b64 = BASE64_STD.encode(Sha256::digest(pub_b64.as_bytes()));
+
+        let entry = ServerEntry {
+            ip_address: "127.0.0.1".into(),
+            region: "JP".into(),
+            web_server_secret: "secret123".into(),
+            capabilities: vec!["OSSH".into()],
+            ssh_obfuscated_port: 443,
+            ..Default::default()
+        };
+        let encoded_line = format!("{}\n", encode_server_entry(&entry).unwrap());
+        let data_hash = Sha256::digest(encoded_line.as_bytes());
+        let sig = rsa_priv
+            .sign(Pkcs1v15Sign::new::<Sha256>(), &data_hash)
+            .unwrap();
+        let pkg_json = serde_json::to_vec(&AuthenticatedDataPackage {
+            data: encoded_line,
+            signing_public_key_digest: key_digest_b64,
+            signature: BASE64_STD.encode(sig),
+        })
+        .unwrap();
+
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&pkg_json).unwrap();
+        let compressed_rsl = Arc::new(z.finish().unwrap());
+
+        let rsl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rsl_port = rsl_listener.local_addr().unwrap().port();
+        let body_srv = Arc::clone(&compressed_rsl);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = rsl_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let n = s.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                assert!(req_str.starts_with("GET //psiphon/web/mjr4-p23r-puwl/server_list_compressed HTTP/1.1"));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_srv.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body_srv).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("psiphon-rsl-fetch-{}", rng.next_u64()));
+        let mut cfg = Config {
+            propagation_channel_id: "FFFFFFFFFFFFFFFF".into(),
+            sponsor_id: "FFFFFFFFFFFFFFFF".into(),
+            remote_server_list_url: format!(
+                "http://127.0.0.1:{rsl_port}//psiphon/web/mjr4-p23r-puwl/server_list_compressed"
+            ),
+            remote_server_list_signature_public_key: pub_b64,
+            data_root_directory: tmp_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        cfg.commit(true).unwrap();
+        open_data_store(&cfg).unwrap();
+        assert!(candidate_server_entries(&cfg).unwrap().is_empty());
+
+        let dialer: Arc<dyn sing::Dialer> = Arc::new(sing::SystemDialer::default());
+        let imported = fetch_remote_server_list(&cfg, &dialer, &CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(imported, 1);
+        assert!(cfg.remote_server_list_path().exists());
+        let cands = candidate_server_entries(&cfg).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].region, "JP");
+
+        close_data_store();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

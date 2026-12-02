@@ -2,20 +2,28 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use bytes::Bytes;
 use ed25519_dalek::{Signature as EdSignature, Verifier, VerifyingKey as EdVerifyingKey};
 use flate2::read::ZlibDecoder;
 use hmac::{Hmac, Mac};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
+use rand::seq::SliceRandom;
 use rsa::RsaPublicKey;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sing::{CancelToken, Dialer, SocksHost, Socksaddr, TlsClientOptions};
+use url::Url;
 
 use crate::config::{Config, tunnel_protocol_base};
 use crate::error::PsiphonError;
@@ -453,14 +461,24 @@ pub fn import_server_entry_lines(
     Ok(imported)
 }
 
+fn promotion_scope_key(config: &Config) -> String {
+    let region = config.egress_region.trim();
+    if region.is_empty() {
+        format!("{}|AUTO", config.network_id)
+    } else {
+        format!("{}|{}", config.network_id, region.to_ascii_uppercase())
+    }
+}
+
 pub fn promote_server_entry(config: &Config, tag: &str) {
     let path = config.datastore_path();
     let key = path.to_string_lossy().into_owned();
+    let promo_key = promotion_scope_key(config);
     let serialized = {
         let mut reg = store_registry().lock();
         let st = reg.stores.entry(key).or_default();
         st.promoted_by_network
-            .insert(config.network_id.clone(), tag.to_string());
+            .insert(promo_key, tag.to_string());
         serde_json::to_vec(st).ok()
     };
     if let Some(bytes) = serialized {
@@ -483,26 +501,291 @@ pub fn candidate_server_entries(config: &Config) -> Result<Vec<ServerEntry>, Psi
     }
 
     let key = config.datastore_path().to_string_lossy().into_owned();
+    let promo_key = promotion_scope_key(config);
     let reg = store_registry().lock();
     let Some(st) = reg.stores.get(&key) else {
         return Ok(Vec::new());
     };
-    let promoted = st.promoted_by_network.get(&config.network_id);
+    let promoted = st.promoted_by_network.get(&promo_key);
 
-    let mut out: Vec<ServerEntry> = st
-        .entries
-        .values()
-        .filter(|e| {
-            config.egress_region.is_empty()
-                || e.region.eq_ignore_ascii_case(&config.egress_region)
+    let mut promoted_entries: Vec<ServerEntry> = Vec::new();
+    let mut rest_entries: Vec<ServerEntry> = Vec::new();
+    for e in st.entries.values().filter(|e| {
+        config.egress_region.is_empty() || e.region.eq_ignore_ascii_case(&config.egress_region)
+    }) {
+        if promoted.is_some_and(|t| t == &e.tag) {
+            promoted_entries.push(e.clone());
+        } else {
+            rest_entries.push(e.clone());
+        }
+    }
+    drop(reg);
+
+    rest_entries.shuffle(&mut rand::thread_rng());
+    // In `Auto` (`egress_region == ""`), keep the promoted server as one of the parallel worker
+    // candidates, while still racing shuffled servers alongside it so changing the underlying
+    // proxy node (e.g. US -> JP) naturally switches to a faster nearby Psiphon server if one wins.
+    promoted_entries.extend(rest_entries);
+    Ok(promoted_entries)
+}
+
+async fn http_get_bytes_via_dialer(
+    dialer: &Arc<dyn Dialer>,
+    raw_url: &str,
+    skip_tls_verify: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, PsiphonError> {
+    let mut current_url = raw_url.trim().to_string();
+    for _redirect in 0..4 {
+        let parsed = Url::parse(&current_url)
+            .map_err(|e| PsiphonError::ServerEntry(format!("invalid RSL URL {current_url:?}: {e}")))?;
+        let use_tls = match parsed.scheme() {
+            "https" => true,
+            "http" => false,
+            other => {
+                return Err(PsiphonError::ServerEntry(format!(
+                    "unsupported RSL URL scheme: {other}"
+                )));
+            }
+        };
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| PsiphonError::ServerEntry("RSL URL missing host".into()))?;
+        let host_clean = host.trim_matches(&['[', ']'][..]);
+        let port = parsed.port().unwrap_or(if use_tls { 443 } else { 80 });
+        let dest = match host_clean.parse::<IpAddr>() {
+            Ok(ip) => Socksaddr::from_ip(ip, port),
+            Err(_) => Socksaddr {
+                host: SocksHost::Fqdn(host_clean.to_string()),
+                port,
+            },
+        };
+
+        let raw_stream = tokio::time::timeout(
+            Duration::from_secs(15),
+            dialer.dial_stream(cancel, &dest),
+        )
+        .await
+        .map_err(|_| PsiphonError::ServerEntry(format!("RSL TCP connect timeout to {host}:{port}")))?
+        .map_err(PsiphonError::Io)?;
+
+        let io_stream: sing::BoxStream = if use_tls {
+            let tls = TlsClientOptions {
+                server_name: host_clean.to_string(),
+                alpn: vec![b"http/1.1".to_vec()],
+                insecure: skip_tls_verify,
+                ..Default::default()
+            }
+            .build()?;
+            let ts = tokio::time::timeout(Duration::from_secs(12), tls.connect(cancel, raw_stream))
+                .await
+                .map_err(|_| PsiphonError::ServerEntry("RSL TLS handshake timeout".into()))??;
+            ts as sing::BoxStream
+        } else {
+            raw_stream
+        };
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io_stream))
+            .await
+            .map_err(|e| PsiphonError::ServerEntry(format!("RSL HTTP handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req_target = if parsed.path().is_empty() {
+            "/".to_string()
+        } else {
+            parsed.path().to_string()
+        };
+        if let Some(q) = parsed.query() {
+            req_target.push('?');
+            req_target.push_str(q);
+        }
+        let host_hdr = match parsed.port() {
+            Some(p) if (use_tls && p != 443) || (!use_tls && p != 80) => format!("{host}:{p}"),
+            _ => host.to_string(),
+        };
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&req_target)
+            .header("Host", host_hdr)
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Accept", "*/*")
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| PsiphonError::ServerEntry(format!("build RSL HTTP request: {e}")))?;
+
+        let resp = tokio::time::timeout(Duration::from_secs(20), sender.send_request(req))
+            .await
+            .map_err(|_| PsiphonError::ServerEntry("RSL HTTP response header timeout".into()))?
+            .map_err(|e| PsiphonError::ServerEntry(format!("RSL HTTP send_request: {e}")))?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+        {
+            if let Ok(next_u) = parsed.join(loc) {
+                current_url = next_u.to_string();
+                continue;
+            }
+        }
+        if !(200..300).contains(&status) {
+            return Err(PsiphonError::ServerEntry(format!(
+                "RSL download returned HTTP {status}"
+            )));
+        }
+
+        let collected = tokio::time::timeout(Duration::from_secs(30), resp.into_body().collect())
+            .await
+            .map_err(|_| PsiphonError::ServerEntry("RSL HTTP body download timeout".into()))?
+            .map_err(|e| PsiphonError::ServerEntry(format!("RSL HTTP body read: {e}")))?;
+        return Ok(collected.to_bytes().to_vec());
+    }
+    Err(PsiphonError::ServerEntry("too many RSL HTTP redirects".into()))
+}
+
+/// Downloads, RSA-verifies, decompresses, caches, and imports remote Psiphon server entries
+/// from `RemoteServerListURLs` / `RemoteServerListUrl` via `dialer`.
+pub async fn fetch_remote_server_list(
+    config: &Config,
+    dialer: &Arc<dyn Dialer>,
+    cancel: &CancelToken,
+) -> Result<usize, PsiphonError> {
+    if config.disable_remote_server_list_fetcher {
+        return Ok(0);
+    }
+    let mut urls: Vec<(String, bool)> = Vec::new();
+    for tu in &config.remote_server_list_urls {
+        if let Ok(u) = tu.decoded_url()
+            && !u.trim().is_empty()
+        {
+            urls.push((u, tu.skip_verify));
+        }
+    }
+    if urls.is_empty() && !config.remote_server_list_url.trim().is_empty() {
+        urls.push((config.remote_server_list_url.trim().to_string(), false));
+    }
+    if urls.is_empty() {
+        return Ok(0);
+    }
+
+    let mut last_err = None;
+    for (url_str, skip_tls_verify) in urls {
+        if cancel.is_cancelled() {
+            return Err(PsiphonError::ServerEntry("RSL download cancelled".into()));
+        }
+        let raw = match http_get_bytes_via_dialer(dialer, &url_str, skip_tls_verify, cancel).await {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let pubkey = config.remote_server_list_signature_public_key.trim();
+        let verified_text = read_authenticated_data_package(&raw, true, pubkey)
+            .or_else(|_| read_authenticated_data_package(&raw, false, pubkey));
+        match verified_text {
+            Ok(text) => {
+                let rsl_path = config.remote_server_list_path();
+                if let Some(parent) = rsl_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&rsl_path, &raw);
+                let count = import_server_entry_lines(config, &text, SERVER_ENTRY_SOURCE_REMOTE, true)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                last_err = Some(PsiphonError::ServerEntry(
+                    "RSL package verified but contained 0 valid server entries".into(),
+                ));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| PsiphonError::ServerEntry("no RSL URLs succeeded".into())))
+}
+
+#[cfg(test)]
+mod region_promotion_tests {
+    use super::*;
+
+    fn hex_entry(ip: &str, region: &str) -> String {
+        let json = serde_json::json!({
+            "ipAddress": ip,
+            "webServerPort": "443",
+            "webServerSecret": "sec",
+            "webServerCertificate": "cert",
+            "sshPort": 22,
+            "sshUsername": "u",
+            "sshPassword": "p",
+            "sshHostKey": "",
+            "sshObfuscatedPort": 443,
+            "sshObfuscatedKey": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "region": region,
+            "capabilities": ["OSSH", "ssh-api-requests"]
         })
-        .cloned()
-        .collect();
+        .to_string();
+        hex::encode(format!("0 0 0 0 {json}"))
+    }
 
-    out.sort_by(|a, b| {
-        let a_prom = promoted.is_some_and(|t| t == &a.tag);
-        let b_prom = promoted.is_some_and(|t| t == &b.tag);
-        b_prom.cmp(&a_prom).then_with(|| a.tag.cmp(&b.tag))
-    });
-    Ok(out)
+    #[test]
+    fn specific_region_promotion_does_not_pin_auto_region() {
+        let dir = std::env::temp_dir().join(format!(
+            "psiphon_promo_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let mut cfg_us = Config {
+            data_root_directory: dir.to_string_lossy().into_owned(),
+            propagation_channel_id: "FFFFFFFFFFFFFFFF".into(),
+            sponsor_id: "FFFFFFFFFFFFFFFF".into(),
+            network_id: "test".into(),
+            egress_region: "US".into(),
+            ..Default::default()
+        };
+        cfg_us.commit(true).unwrap();
+        open_data_store(&cfg_us).unwrap();
+
+        let lines = [
+            hex_entry("198.51.100.1", "US"),
+            hex_entry("203.0.113.10", "JP"),
+            hex_entry("203.0.113.11", "SG"),
+            hex_entry("203.0.113.12", "TW"),
+        ]
+        .join("\n");
+        import_server_entry_lines(&cfg_us, &lines, "EMBEDDED", true).unwrap();
+
+        let us_cands = candidate_server_entries(&cfg_us).unwrap();
+        assert_eq!(us_cands.len(), 1);
+        promote_server_entry(&cfg_us, &us_cands[0].tag);
+
+        let mut cfg_auto = cfg_us.clone();
+        cfg_auto.egress_region.clear();
+        cfg_auto.commit(true).unwrap();
+
+        // Promoting JP under AUTO must keep JP promoted for AUTO without overwriting US's promotion.
+        let auto_cands = candidate_server_entries(&cfg_auto).unwrap();
+        assert_eq!(auto_cands.len(), 4);
+        let jp_tag = auto_cands
+            .iter()
+            .find(|e| e.region == "JP")
+            .unwrap()
+            .tag
+            .clone();
+        promote_server_entry(&cfg_auto, &jp_tag);
+
+        let auto_after = candidate_server_entries(&cfg_auto).unwrap();
+        assert_eq!(auto_after[0].tag, jp_tag);
+        let us_after = candidate_server_entries(&cfg_us).unwrap();
+        assert_eq!(us_after[0].region, "US");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
