@@ -60,3 +60,9 @@ build/
 .idea/
 
 /target
+
+# Standardized OS & build hygiene
+.DS_Store
+._*
+/archive/
+*.swp
